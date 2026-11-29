@@ -869,7 +869,9 @@ jobs:
             sums["${target}"]="${matched}"
           done
 
-          # 構造は tmknom/homebrew-tap の Formula/valid.rb（GoReleaser が生成したもの）に揃える。
+          # brew audit --strict に通る構造にする。ターゲットごとに変わる url と sha256 だけを on_intel と on_arm に置き、
+          # install はブロックの外で1つだけ定義する。Homebrew はアーカイブでないダウンロードを URL の末尾の名前で置くため、install はその名前で入れる。
+          # version は URL の配布名から読み取られ、明示すると audit が重複を指摘するため書かない。
           # EOF をクォートしないため bash の変数は展開され、$ で始まらない Ruby の式展開 #{bin} は展開されない
           cat > "${RUNNER_TEMP}/formula.rb" << EOF
           # typed: false
@@ -879,49 +881,32 @@ jobs:
           class ${FORMULA_CLASS} < Formula
             desc "${FORMULA_DESC}"
             homepage "https://github.com/${GITHUB_REPOSITORY}"
-            version "${version_number}"
             license "${FORMULA_LICENSE}"
 
             on_macos do
-              if Hardware::CPU.intel?
+              on_intel do
                 url "${base_url}/${APP_NAME}_${version_number}_darwin_amd64"
                 sha256 "${sums[darwin_amd64]}"
-
-                def install
-                  bin.install "${APP_NAME}_${version_number}_darwin_amd64" => "${APP_NAME}"
-                end
               end
-              if Hardware::CPU.arm?
+              on_arm do
                 url "${base_url}/${APP_NAME}_${version_number}_darwin_arm64"
                 sha256 "${sums[darwin_arm64]}"
-
-                def install
-                  bin.install "${APP_NAME}_${version_number}_darwin_arm64" => "${APP_NAME}"
-                end
               end
             end
 
             on_linux do
-              if Hardware::CPU.intel?
-                if Hardware::CPU.is_64_bit?
-                  url "${base_url}/${APP_NAME}_${version_number}_linux_amd64"
-                  sha256 "${sums[linux_amd64]}"
-
-                  def install
-                    bin.install "${APP_NAME}_${version_number}_linux_amd64" => "${APP_NAME}"
-                  end
-                end
+              on_intel do
+                url "${base_url}/${APP_NAME}_${version_number}_linux_amd64"
+                sha256 "${sums[linux_amd64]}"
               end
-              if Hardware::CPU.arm?
-                if Hardware::CPU.is_64_bit?
-                  url "${base_url}/${APP_NAME}_${version_number}_linux_arm64"
-                  sha256 "${sums[linux_arm64]}"
-
-                  def install
-                    bin.install "${APP_NAME}_${version_number}_linux_arm64" => "${APP_NAME}"
-                  end
-                end
+              on_arm do
+                url "${base_url}/${APP_NAME}_${version_number}_linux_arm64"
+                sha256 "${sums[linux_arm64]}"
               end
+            end
+
+            def install
+              bin.install File.basename(stable.url) => "${APP_NAME}"
             end
 
             test do
@@ -966,7 +951,12 @@ jobs:
           if file_sha="$(gh api "${contents}" --jq .sha 2>&1)"; then
             sha_args=(-f "sha=${file_sha}")
             formula="$(gh api -H "Accept: application/vnd.github.raw+json" "${contents}")"
-            existing_version="$(awk '$1 == "version" {gsub(/"/, "", $2); print $2; exit}' <<< "${formula}")"
+            # 書き出す定義ファイルは version を持たないため、url のタグからバージョンを読む。
+            # 読めない定義ファイルは比べずに PR を作り、PR の差分で置き換えてよいかを確かめる
+            pattern="/releases/download/v([0-9]+\.[0-9]+\.[0-9]+)/"
+            if [[ "${formula}" =~ ${pattern} ]]; then
+              existing_version="${BASH_REMATCH[1]}"
+            fi
           elif [[ "${file_sha}" != *"(HTTP 404)"* ]]; then
             echo "::error::Could not check ${formula_path}: ${file_sha}"
             exit 1
