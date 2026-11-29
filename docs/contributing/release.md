@@ -16,10 +16,11 @@ Go CLI を、Git タグのプッシュを起点に GitHub Releases と GitHub Co
 | 配布物 | Linux / macOS / Windows × amd64 / arm64 の 6 種類のバイナリと、バイナリごとの SBOM（SPDX JSON）。バイナリはアーカイブにせず、そのまま配布する |
 | コンテナ | `linux/amd64`、`linux/arm64` のマルチアーキテクチャイメージ `ghcr.io/<owner>/<repo>` |
 | リリースの起点 | ローカルで作成してプッシュした `vX.Y.Z` 形式の Git タグ |
-| 認証 | `GITHUB_TOKEN` と GitHub Actions の OIDC だけを使う。長期保管する秘密鍵や GitHub App は導入しない |
+| 認証 | `GITHUB_TOKEN` と GitHub Actions の OIDC を使う。Homebrew tap への PR には、OIDC で GATES に要求した短命の GitHub App のトークンを使う。長期保管する秘密鍵は持たない |
 | cgo | `CGO_ENABLED=0` で固定する |
 
-deb / rpm / apk の OS パッケージと Homebrew Formula は、現時点では配布しません。
+deb / rpm / apk の OS パッケージは、現時点では配布しません。
+Homebrew Formula は、tap リポジトリへの PR として届けます（[homebrew](#homebrew)）。
 
 ## 保証する性質と保証しない内容
 
@@ -48,10 +49,10 @@ SLSA の Build Level を名乗ることは目的にしません。
 `v0` のような形式外のタグやプレリリースのタグでは、ワークフローが起動しません。
 
 - **バージョンの正本**：Git タグである。ビルドはタグが指すコミット SHA（`GITHUB_SHA`）から行い、実行中に `main` の最新状態を解決し直さない
-- **起動者の制限**：すべてのジョブの `if` で `github.actor_id == github.repository_owner_id` と `github.triggering_actor == github.repository_owner` の両方を要求する。`github.actor` は再実行しても最初の実行者のままで、再実行はその権限で動くため、再実行した者を `github.triggering_actor` で確かめる。`triggering_actor` には ID がないため、ユーザー名で比べる。最初のジョブだけに置かないのは、「Re-run failed jobs」では成功済みのジョブが実行し直されず、その `if` も評価し直されないためである。必須なのは書き込みの権限を持つジョブ（attest、container、release）で、読み取り専用のジョブにも置くのは、ジョブごとに要否を判断せずに済む規則にするためである
+- **起動者の制限**：すべてのジョブの `if` で `github.actor_id == github.repository_owner_id` と `github.triggering_actor == github.repository_owner` の両方を要求する。`github.actor` は再実行しても最初の実行者のままで、再実行はその権限で動くため、再実行した者を `github.triggering_actor` で確かめる。`triggering_actor` には ID がないため、ユーザー名で比べる。最初のジョブだけに置かないのは、「Re-run failed jobs」では成功済みのジョブが実行し直されず、その `if` も評価し直されないためである。必須なのは書き込みの権限を持つジョブ（attest、container、release、homebrew）で、読み取り専用のジョブにも置くのは、ジョブごとに要否を判断せずに済む規則にするためである
 - **タグの移動**：公開物を残したまま、タグを別のコミットへ移動しない。ソースを直す場合は新しいバージョンを使うか、[失敗時のやり直し](#失敗時のやり直し) の手順で公開物を削除してから作り直す
 - **正式リリースの完了点**：GitHub Release の公開である。タグや GHCR のイメージが存在しても、GitHub Release が公開されるまではリリース済みと扱わない
-- **ワークフローの成功**：post-verify までのすべてのジョブが成功した状態である。正式リリースの完了点とは別に判定するため、post-verify が失敗した場合は「公開済みだが、公開後の照合に失敗した」状態になる
+- **ワークフローの成功**：homebrew までのすべてのジョブが成功した状態である。正式リリースの完了点とは別に判定するため、post-verify が失敗した場合は「公開済みだが、公開後の照合に失敗した」状態に、homebrew だけが失敗した場合は「公開と照合は済んだが、tap への PR がない」状態になる
 
 CLI は `--version` で、ビルド時に `-X main.version=<バージョン>` で埋め込んだ値を出力します。
 値は先頭の `v` を除いた形（`1.2.3`）で、配布するバイナリのファイル名に入るバージョンと同じです。
@@ -90,6 +91,9 @@ release ── 来歴を検証し、container-image.txt を作り、GitHub Relea
     │
     ▼
 post-verify ── 公開済みのアセットと GHCR を取得し直して照合
+    │
+    ▼
+homebrew ── Homebrew の定義ファイルを書き出し、tap リポジトリへ PR を作成
 ```
 
 取り消しにくい処理ほど後ろに置きます。
@@ -105,6 +109,7 @@ GHCR への公開は、ビルドと配布するバイナリの確認、来歴証
 | verify-image | container | `attestations: read` | なし |
 | release | attest、container、verify-image | `contents: write`、`attestations: read` | なし |
 | post-verify | container、release | `contents: read`、`attestations: read` | なし |
+| homebrew | post-verify | `id-token: write` | なし |
 
 ワークフロー全体の `permissions` は `{}` とし、権限は各ジョブに明示します。
 Action はトークンを引数で渡さなくても `github.token` を参照できる場合があるため、権限の付与そのものを絞ります。
@@ -114,6 +119,7 @@ Action はトークンを引数で渡さなくても `github.token` を参照で
 - **コードを実行するジョブ**（test、build）には、OIDC と公開の権限を与えない
 - **署名するジョブ**（attest）は、Checkout もビルドもせず、受け取ったチェックサムに署名するだけにする
 - **公開するジョブ**（container、release）では、リポジトリのコードを実行しない。container はベースイメージの参照を読むためだけに Checkout し、ビルドに使う Dockerfile はワークフロー定義の中で書き出す（[コンテナイメージ](#コンテナイメージ)）。release は Checkout せずに受け取ったファイルをデータとして登録する
+- **tap へ PR を作るジョブ**（homebrew）は、Checkout も GoReleaser も実行しない。`id-token: write` で GATES からトークンを発行し、同じジョブの中で使い終える
 
 ## 各ジョブの責務
 
@@ -248,7 +254,8 @@ post-verify も、Release が Draft でないことを確かめます。
 ### post-verify
 
 公開した GitHub Release と GHCR のイメージを取得し直し、ワークフローが生成した正規の成果物と照合します。
-このジョブの成功をもって、ワークフローの成功とします（[リリースの起点とバージョン](#リリースの起点とバージョン)）。
+GitHub Release の公開と公開後の検証は、このジョブで完了します。
+tap への PR は、その後に続く別の公開先として [homebrew](#homebrew) が作ります。
 
 - **公開の状態**：Release が Draft ではなく、タグが `GITHUB_SHA` を指したままである
 - **アセット**：取得したアセットが、正規の成果物に `container-image.txt` を加えたものと過不足なく一致する
@@ -261,6 +268,65 @@ verify-image と同じく、GHCR にはログインせず、`packages: read` も
 自動では取り消さず、失敗の内容を見てから削除してやり直すかを判断します。
 `release-assets` の保持期間は 1 日のため、それを過ぎると post-verify だけを再実行できません。
 その場合は [失敗時のやり直し](#失敗時のやり直し) の手順で全体をやり直します。
+
+### homebrew
+
+Homebrew の定義ファイル（Formula）を書き出し、tap リポジトリに、その定義ファイルを追加または更新する PR を作ります。
+PR を作る先は、ジョブの `env` の `TAP_REPOSITORY` です。
+動作が安定するまでは検証用の tap（`tmknom/homebrew-test-tap`）を向け、安定してから本番の tap（`tmknom/homebrew-tap`）に切り替えます。
+`TAP_REPOSITORY` をリポジトリの Variables にしないのは、トークンで書き込む先の変更を、ワークフローの差分としてレビューし、来歴の署名に使うワークフローのコミットにも残すためです。
+
+PR の作成を build で行わず、post-verify の後の専用のジョブに置く理由は二つあります。
+一つ目は、build に `id-token: write` を渡さないためです。
+build で OIDC トークンを取得できると、GoReleaser や依存モジュールのコードが、このワークフローの名義で来歴に署名したり、GATES からトークンを発行したりできてしまいます。
+二つ目は、公開の順序を保つためです。
+build で PR を作ると、まだ存在しない Release のアセットを指す定義ファイルが、検証より前に tap へ出てしまいます。
+
+定義ファイルは GoReleaser で生成せず、ワークフロー定義に固定した内容から書き出します。
+GoReleaser に生成させて Artifact で受け渡すと、build で動くコードが定義ファイルの `install` の処理などを書き換えても、検証を経ずに tap へ届くためです。
+[コンテナイメージ](#コンテナイメージ) の Dockerfile と同じ考え方で、定義ファイルに入る値は、ワークフロー定義に固定した値、バージョン、`SHA256SUMS` から取った sha256 だけになります。
+homebrew は post-verify の後に動くため、`sha256sum -c SHA256SUMS` が通れば、その `SHA256SUMS` は公開済みの検証されたアセットと一致します。
+定義ファイルの内容を変えるときは、release.yml の Prepare formula のステップを変えます。
+
+定義ファイルには Cask ではなく Formula を使います。
+Homebrew の方針では、ビルド済みのバイナリだけを配るソフトウェアは Cask に属しますが、Cask で入れたファイルには quarantine 属性が付き、macOS の Gatekeeper が開発者の署名と公証を確かめます。
+配布するバイナリは Apple の Developer ID で署名しておらず、公証も受けていないため、Cask では macOS で起動を止められます。
+Formula で入れたバイナリが macOS で起動できるかは、検証用の tap で確かめます。
+利用者が入れるバイナリの完全性は、Formula の sha256 と、[利用者による検証](#利用者による検証) の来歴で担保します。
+
+トークンは、GATES の issue-token アクションで、定義ファイルを用意した後に発行します。
+対象は `TAP_REPOSITORY` の1リポジトリだけ、権限は `contents:write`（ブランチの作成とコミット）と `pull_requests:write`（PR の作成）だけです。
+同じジョブの中で使い終え、ジョブの終わりに issue-token の post 処理が revoke します。
+tap リポジトリは clone せず、REST API だけでブランチを作り、定義ファイルをコミットし、PR を作るため、トークンは git の設定やファイルに残りません。
+
+トークンの発行には、GATES 側とこのリポジトリに次の設定が要ります。
+どれかが欠けていると Issue token のステップで失敗し、PR を作る前に止まるため、設定を直してから homebrew だけを再実行できます。
+
+- **接続情報**：Secret の `GATES_AWS_ACCOUNT_ID` と、Variables の `GATES_ROLE_NAME`、`GATES_FUNCTION_NAME`、`GATES_AWS_REGION`、`GATES_AUDIENCE`。名前と値は GATES の運用者の手順（Registering the Connection Information）に従う。`role-arn` は AWS アカウント ID とロール名から組み立てる
+- **OIDC の `sub` の形式**：IAM ロールの信頼ポリシーは、不変の ID を含む `sub` を要求する。`gh api repos/<owner>/<repo>/actions/oidc/customization/sub` の `use_immutable_subject` が `true` である
+- **GATES のデプロイの設定**：発行上限（`issuable_permissions`）に `contents:write` と `pull_requests:write` が入っている。tap が保護対象（`protected_repositories`）に入っていない
+- **リポジトリポリシー**：GATES がリポジトリポリシーを適用する設定なら、tap の既定ブランチの `.github/gates-policy.yml` が、このリポジトリに上記の権限を許している
+
+`contents:write` のトークンは、PR を経ずに既定ブランチへ直接 push でき、リポジトリポリシー自体も書き換えられます。
+そのため tap の既定ブランチには、承認を 1 件求める PR の必須化、force push と削除の禁止を Ruleset で設定し、bypass list に GitHub App を入れません。
+PR は自動ではマージせず、人が確認してからマージします。
+この承認が、tap への公開の最後の関門になります。
+
+tap の定義ファイルのバージョンが、リリースするバージョンより `sort -V` で大きいときは、PR を作らずに警告を出して終えます。
+古いバージョンの系列の修正リリースで、利用者の入れるバージョンを戻さないためです。
+Release の公開は済んでいるため、ジョブは失敗させません。
+
+再実行で既存のブランチや PR を上書きしないよう、ブランチ（`<app>-vX.Y.Z`）がないことを確かめてから作ります。
+ブランチの有無は、`gh api` がエラーメッセージに `(HTTP 404)` を含むときだけ「存在しない」と判定し、それ以外の失敗では止めます。
+homebrew だけが失敗したときは「Re-run failed jobs」で再実行でき、トークンは再実行のたびに発行し直します。
+PR の作成まで進んでから失敗した場合や、作った PR をやり直したい場合は、ブランチが残っているため再実行は止まります。
+tap リポジトリで PR を閉じてブランチを消してから再実行します。
+
+homebrew だけを再実行できるのは、`release-assets` の保持期間（1 日）のあいだです。
+定義ファイルの sha256 を、公開後の Release ではなく、同じ実行で post-verify が照合した Artifact から取るためです。
+公開後の Release のアセットは署名で保護されていないため、時間を置いてから取り直したものは、post-verify の照合の保証を受けません。
+保持期間を過ぎた場合は、Release を残したまま、tap に PR を手で作ります。
+定義ファイルは Prepare formula と同じ内容で書き、sha256 は [利用者による検証](#利用者による検証) の手順で来歴を確かめたアセットから取ります。
 
 ## 成果物とジョブ間の受け渡し
 
@@ -369,6 +435,7 @@ Public リポジトリでは BuildKit の Provenance にビルド引数が記録
 3. GHCR から digest 指定で取得したイメージを検証する
 4. `container-image.txt` を作り、GitHub Release を公開する
 5. 公開済みのアセットと GHCR を取得し直して照合する
+6. Homebrew の定義ファイルを書き出し、tap リポジトリへ PR を作る
 
 GitHub Releases と GHCR は原子的に公開できないため、手順 2 から 4 の間は GHCR にだけイメージがある状態になります。
 この間に失敗した場合の部分成功は、避けられない状態として受け入れます。
@@ -383,7 +450,8 @@ GitHub Releases と GHCR は原子的に公開できないため、手順 2 か�
 | preflight、test、build、attest | 何も公開されていない。原因を直し、必要ならタグを削除して新しいコミットにタグを付け直す。ソースが変わらないなら失敗したジョブを再実行してよい |
 | container | GHCR にイメージがある可能性がある。公開前に失敗したなら「Re-run failed jobs」で再実行してよい。公開後に失敗したなら、再実行は公開直前の確認で止まるため、GHCR のバージョンを削除してから再実行するか、新しいバージョンでやり直す |
 | verify-image | GHCR にイメージがある。「Re-run failed jobs」では container が実行されず、公開済みのイメージをそのまま検証し直す。「Re-run all jobs」は preflight で止まるため、GHCR のバージョンを削除してから実行する |
-| release 以降 | GitHub Release が公開されているか、Draft が残っている可能性がある。下記の手順で全体をやり直す。Draft も Release と同じく削除する |
+| release、post-verify | GitHub Release が公開されているか、Draft が残っている可能性がある。下記の手順で全体をやり直す。Draft も Release と同じく削除する |
+| homebrew | GitHub Release の公開と照合は済んでいる。`release-assets` の保持期間内なら「Re-run failed jobs」で homebrew だけを再実行する。tap にブランチが残っていれば、PR を閉じてブランチを消してから再実行する。保持期間を過ぎたら、Release を残したまま tap に PR を手で作る（[homebrew](#homebrew)） |
 
 同じバージョンを作り直すときは、GitHub Release、Git タグ、GHCR の該当バージョンを手動で削除してから、タグをプッシュし直します。
 
@@ -509,7 +577,7 @@ Syft はタグではなく `main` ブランチのワークフローで署名し�
 6. コンテナ内のバイナリは、配布する Linux バイナリとバイト単位で一致する。
 7. コンテナイメージは、digest で固定したベースイメージとビルドコンテキストのファイルだけで作り、ビルド中にコマンドを実行しない。
 8. 来歴証明の subject は、配布するバイナリと SBOM の SHA-256、Image Index の digest である。
-9. OIDC の権限は attest と container だけに、公開の権限は container と release だけに与える。
+9. OIDC の権限は attest、container、homebrew だけに、GitHub Release と GHCR への公開の権限は container と release だけに与える。tap リポジトリへの書き込みは homebrew だけが GATES のトークンで行い、PR を作るところまでとする。マージは人が行う。
 10. 必須の検証に失敗した場合は、GitHub Release を公開しない。
 11. 既存の GitHub Release と GHCR のバージョンタグを、自動で上書きしない。
 12. 公開済みの Release のアセットを自動で変更しない。作り直す場合は Release ごと削除する。
@@ -525,6 +593,8 @@ Syft はタグではなく `main` ブランチのワークフローで署名し�
 - **公開物の書き換え**：Immutable Release を採用していないため、公開後のアセットとタグは書き換えから保護されていない
 - **作り直す前のビルドの Attestation**：利用者による検証はタグの名前を固定し、コミットを固定しない。[失敗時のやり直し](#失敗時のやり直し) で同じバージョンを作り直しても、前の実行が付けた Attestation は残るため、前のビルドのバイナリやイメージも利用者の検証を通る
 - **Linux 以外の OS での実行**：macOS と Windows のバイナリは、リリースのどの工程でも実行していない。通常 CI が OS ごとに確かめていなければ、OS 固有の不具合を公開前に検出できない
+- **tap への書き込みの権限**：homebrew のトークンは `contents:write` を持ち、既定ブランチへの直接の push とリポジトリポリシーの書き換えを防ぐのは tap の Ruleset である。Ruleset が外れると、トークンが漏れたときに、利用者が `brew install` で入れる定義ファイルをレビューなしに書き換えられる
+- **macOS での Gatekeeper の扱い**：Formula で入れたバイナリに quarantine 属性が付かないことは、Homebrew のドキュメントに書かれておらず、検証用の tap で確かめる前提である
 - **待機中の実行の取り消し**：`concurrency` の `queue` が `single` のため、リリースの実行中に2つ以上の実行が待機に入ると、先に待機していた実行が取り消される。取り消しは実行の一覧に残るため、気付いた時点で再実行する
 
 ## 将来の拡張
@@ -540,7 +610,6 @@ Syft はタグではなく `main` ブランチのワークフローで署名し�
 | 再ビルドによる再現性の確認 | Attestation と実行確認に加えて必要と判断したとき | 別の runner で再ビルドし、正規の `SHA256SUMS` のバイナリの行で照合する。SBOM は生成のたびに変わるため照合から外す |
 | Immutable Release | 同じバージョンの作り直しが不要になったとき | Immutable Releases と Tag Rulesets を有効にし、post-verify と利用者向けの手順に `gh release verify` を加える |
 | deb / rpm / apk | 配布を求められたとき | GoReleaser の `nfpms` を第一候補とし、build が生成したバイナリを再コンパイルせずに格納する |
-| Homebrew Formula | 配布を求められたとき | 別リポジトリへの書き込み権限と認証情報の設計が必要になる |
 
 次の項目は、拡張の予定もありません。
 
