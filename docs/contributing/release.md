@@ -16,7 +16,7 @@ Go CLI を、Git タグのプッシュを起点に GitHub Releases と GitHub Co
 | 配布物 | Linux / macOS / Windows × amd64 / arm64 の 6 種類のバイナリと、バイナリごとの SBOM（SPDX JSON）。バイナリはアーカイブにせず、そのまま配布する |
 | コンテナ | `linux/amd64`、`linux/arm64` のマルチアーキテクチャイメージ `ghcr.io/<owner>/<repo>` |
 | リリースの起点 | ローカルで作成してプッシュした `vX.Y.Z` 形式の Git タグ |
-| 認証 | `GITHUB_TOKEN` と GitHub Actions の OIDC だけを使う。Homebrew tap への PR には、OIDC で GATES に要求した短命の GitHub App のトークンを使う。長期保管する秘密鍵は持たない |
+| 認証 | `GITHUB_TOKEN` と GitHub Actions の OIDC を使う。Homebrew tap への PR には、OIDC で GATES に要求した短命の GitHub App のトークンを使う。長期保管する秘密鍵は持たない |
 | cgo | `CGO_ENABLED=0` で固定する |
 
 deb / rpm / apk の OS パッケージは、現時点では配布しません。
@@ -49,7 +49,7 @@ SLSA の Build Level を名乗ることは目的にしません。
 `v0` のような形式外のタグやプレリリースのタグでは、ワークフローが起動しません。
 
 - **バージョンの正本**：Git タグである。ビルドはタグが指すコミット SHA（`GITHUB_SHA`）から行い、実行中に `main` の最新状態を解決し直さない
-- **起動者の制限**：すべてのジョブの `if` で `github.actor_id == github.repository_owner_id` と `github.triggering_actor == github.repository_owner` の両方を要求する。`github.actor` は再実行しても最初の実行者のままで、再実行はその権限で動くため、再実行した者を `github.triggering_actor` で確かめる。`triggering_actor` には ID がないため、ユーザー名で比べる。最初のジョブだけに置かないのは、「Re-run failed jobs」では成功済みのジョブが実行し直されず、その `if` も評価し直されないためである。必須なのは書き込みの権限を持つジョブ（attest、container、release）で、読み取り専用のジョブにも置くのは、ジョブごとに要否を判断せずに済む規則にするためである
+- **起動者の制限**：すべてのジョブの `if` で `github.actor_id == github.repository_owner_id` と `github.triggering_actor == github.repository_owner` の両方を要求する。`github.actor` は再実行しても最初の実行者のままで、再実行はその権限で動くため、再実行した者を `github.triggering_actor` で確かめる。`triggering_actor` には ID がないため、ユーザー名で比べる。最初のジョブだけに置かないのは、「Re-run failed jobs」では成功済みのジョブが実行し直されず、その `if` も評価し直されないためである。必須なのは書き込みの権限を持つジョブ（attest、container、release、homebrew）で、読み取り専用のジョブにも置くのは、ジョブごとに要否を判断せずに済む規則にするためである
 - **タグの移動**：公開物を残したまま、タグを別のコミットへ移動しない。ソースを直す場合は新しいバージョンを使うか、[失敗時のやり直し](#失敗時のやり直し) の手順で公開物を削除してから作り直す
 - **正式リリースの完了点**：GitHub Release の公開である。タグや GHCR のイメージが存在しても、GitHub Release が公開されるまではリリース済みと扱わない
 - **ワークフローの成功**：homebrew までのすべてのジョブが成功した状態である。正式リリースの完了点とは別に判定するため、post-verify が失敗した場合は「公開済みだが、公開後の照合に失敗した」状態に、homebrew だけが失敗した場合は「公開と照合は済んだが、tap への PR がない」状態になる
@@ -312,11 +312,21 @@ tap リポジトリは clone せず、REST API だけでブランチを作り、
 PR は自動ではマージせず、人が確認してからマージします。
 この承認が、tap への公開の最後の関門になります。
 
+tap の定義ファイルのバージョンが、リリースするバージョンより `sort -V` で大きいときは、PR を作らずに警告を出して終えます。
+古いバージョンの系列の修正リリースで、利用者の入れるバージョンを戻さないためです。
+Release の公開は済んでいるため、ジョブは失敗させません。
+
 再実行で既存のブランチや PR を上書きしないよう、ブランチ（`<app>-vX.Y.Z`）がないことを確かめてから作ります。
 ブランチの有無は、`gh api` がエラーメッセージに `(HTTP 404)` を含むときだけ「存在しない」と判定し、それ以外の失敗では止めます。
 homebrew だけが失敗したときは「Re-run failed jobs」で再実行でき、トークンは再実行のたびに発行し直します。
 PR の作成まで進んでから失敗した場合や、作った PR をやり直したい場合は、ブランチが残っているため再実行は止まります。
 tap リポジトリで PR を閉じてブランチを消してから再実行します。
+
+homebrew だけを再実行できるのは、`release-assets` の保持期間（1 日）のあいだです。
+定義ファイルの sha256 を、公開後の Release ではなく、同じ実行で post-verify が照合した Artifact から取るためです。
+公開後の Release のアセットは署名で保護されていないため、時間を置いてから取り直したものは、post-verify の照合の保証を受けません。
+保持期間を過ぎた場合は、Release を残したまま、tap に PR を手で作ります。
+定義ファイルは Prepare formula と同じ内容で書き、sha256 は [利用者による検証](#利用者による検証) の手順で来歴を確かめたアセットから取ります。
 
 ## 成果物とジョブ間の受け渡し
 
@@ -441,7 +451,7 @@ GitHub Releases と GHCR は原子的に公開できないため、手順 2 か�
 | container | GHCR にイメージがある可能性がある。公開前に失敗したなら「Re-run failed jobs」で再実行してよい。公開後に失敗したなら、再実行は公開直前の確認で止まるため、GHCR のバージョンを削除してから再実行するか、新しいバージョンでやり直す |
 | verify-image | GHCR にイメージがある。「Re-run failed jobs」では container が実行されず、公開済みのイメージをそのまま検証し直す。「Re-run all jobs」は preflight で止まるため、GHCR のバージョンを削除してから実行する |
 | release、post-verify | GitHub Release が公開されているか、Draft が残っている可能性がある。下記の手順で全体をやり直す。Draft も Release と同じく削除する |
-| homebrew | GitHub Release の公開と照合は済んでいる。「Re-run failed jobs」で homebrew だけを再実行する。tap にブランチが残っていれば、PR を閉じてブランチを消してから再実行する（[homebrew](#homebrew)） |
+| homebrew | GitHub Release の公開と照合は済んでいる。`release-assets` の保持期間内なら「Re-run failed jobs」で homebrew だけを再実行する。tap にブランチが残っていれば、PR を閉じてブランチを消してから再実行する。保持期間を過ぎたら、Release を残したまま tap に PR を手で作る（[homebrew](#homebrew)） |
 
 同じバージョンを作り直すときは、GitHub Release、Git タグ、GHCR の該当バージョンを手動で削除してから、タグをプッシュし直します。
 
@@ -567,7 +577,7 @@ Syft はタグではなく `main` ブランチのワークフローで署名し�
 6. コンテナ内のバイナリは、配布する Linux バイナリとバイト単位で一致する。
 7. コンテナイメージは、digest で固定したベースイメージとビルドコンテキストのファイルだけで作り、ビルド中にコマンドを実行しない。
 8. 来歴証明の subject は、配布するバイナリと SBOM の SHA-256、Image Index の digest である。
-9. OIDC の権限は attest、container、homebrew だけに、公開の権限は container と release だけに与える。tap リポジトリへの書き込みは、homebrew が GATES のトークンで PR を作るところまでとし、マージは人が行う。
+9. OIDC の権限は attest、container、homebrew だけに、GitHub Release と GHCR への公開の権限は container と release だけに与える。tap リポジトリへの書き込みは homebrew だけが GATES のトークンで行い、PR を作るところまでとする。マージは人が行う。
 10. 必須の検証に失敗した場合は、GitHub Release を公開しない。
 11. 既存の GitHub Release と GHCR のバージョンタグを、自動で上書きしない。
 12. 公開済みの Release のアセットを自動で変更しない。作り直す場合は Release ごと削除する。
@@ -600,6 +610,7 @@ Syft はタグではなく `main` ブランチのワークフローで署名し�
 | 再ビルドによる再現性の確認 | Attestation と実行確認に加えて必要と判断したとき | 別の runner で再ビルドし、正規の `SHA256SUMS` のバイナリの行で照合する。SBOM は生成のたびに変わるため照合から外す |
 | Immutable Release | 同じバージョンの作り直しが不要になったとき | Immutable Releases と Tag Rulesets を有効にし、post-verify と利用者向けの手順に `gh release verify` を加える |
 | deb / rpm / apk | 配布を求められたとき | GoReleaser の `nfpms` を第一候補とし、build が生成したバイナリを再コンパイルせずに格納する |
+
 次の項目は、拡張の予定もありません。
 
 - **コンテナイメージの脆弱性検査**：ベースイメージは Distroless static で、格納するのは Go バイナリ1つだけである
