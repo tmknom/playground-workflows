@@ -302,7 +302,7 @@ tap リポジトリは clone せず、REST API だけでブランチを作り、
 トークンの発行には、GATES 側とこのリポジトリに次の設定が要ります。
 どれかが欠けていると Issue token のステップで失敗し、PR を作る前に止まるため、設定を直してから homebrew だけを再実行できます。
 
-- **リポジトリの Variables**：`GATES_ROLE_ARN`、`GATES_FUNCTION_NAME`、`GATES_AWS_REGION`、`GATES_AUDIENCE`。値は GATES の運用者から受け取る。どれも秘密ではない
+- **接続情報**：Secret の `GATES_AWS_ACCOUNT_ID` と、Variables の `GATES_ROLE_NAME`、`GATES_FUNCTION_NAME`、`GATES_AWS_REGION`、`GATES_AUDIENCE`。名前と値は GATES の運用者の手順（Registering the Connection Information）に従う。`role-arn` は AWS アカウント ID とロール名から組み立てる
 - **OIDC の `sub` の形式**：IAM ロールの信頼ポリシーは、不変の ID を含む `sub` を要求する。`gh api repos/<owner>/<repo>/actions/oidc/customization/sub` の `use_immutable_subject` が `true` である
 - **GATES のデプロイの設定**：発行上限（`issuable_permissions`）に `contents:write` と `pull_requests:write` が入っている。tap が保護対象（`protected_repositories`）に入っていない
 - **リポジトリポリシー**：GATES がリポジトリポリシーを適用する設定なら、tap の既定ブランチの `.github/gates-policy.yml` が、このリポジトリに上記の権限を許している

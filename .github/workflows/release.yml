@@ -932,14 +932,15 @@ jobs:
           cat "${RUNNER_TEMP}/formula.rb"
 
       # トークンが有効な時間を短くするため、定義ファイルを用意してから発行する。
-      # トークンは post 処理でジョブの終わりに revoke される
+      # トークンは post 処理でジョブの終わりに revoke される。
+      # 接続情報の名前は GATES の利用者向けの手順に揃え、AWS アカウント ID だけを Secret に置く
       - name: Issue token
         id: token
         uses: tmknom/gates/actions/issue-token@e62e38d7e90530d2c41a7e0959f8765d27f367ec # v0.3.0
         with:
           repositories: ${{ env.TAP_REPOSITORY }}
           permissions: contents:write,pull_requests:write
-          role-arn: ${{ vars.GATES_ROLE_ARN }}
+          role-arn: arn:aws:iam::${{ secrets.GATES_AWS_ACCOUNT_ID }}:role/${{ vars.GATES_ROLE_NAME }}
           function-name: ${{ vars.GATES_FUNCTION_NAME }}
           aws-region: ${{ vars.GATES_AWS_REGION }}
           audience: ${{ vars.GATES_AUDIENCE }}
