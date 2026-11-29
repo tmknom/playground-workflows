@@ -387,7 +387,6 @@ jobs:
           BASE_IMAGE_FILE: Dockerfile
         run: |
           set -euo pipefail
-          # コメント行と空行を除くと、digest で固定した FROM の 1 行だけであることを確かめる
           from="$(grep -Ev '^[[:space:]]*(#|$)' "${BASE_IMAGE_FILE}" || true)"
           pattern='^FROM ([^$[:space:]@]+)@(sha256:[0-9a-f]{64})$'
           if [[ ! "${from}" =~ ${pattern} ]]; then
@@ -588,8 +587,6 @@ jobs:
             --deny-self-hosted-runners
           echo "Attestation verified: ${IMAGE_REF}"
 
-          # イメージ内のバイナリが、配布するバイナリとバイト単位で一致することを確かめる。
-          # 実行ユーザーは、プラットフォームを指定して作ったコンテナの設定から読む
           cid="$(docker create --platform "linux/${ARCH}" "${IMAGE_REF}")"
           docker cp "${cid}:/usr/local/bin/${APP_NAME}" "${RUNNER_TEMP}/from-image"
           user="$(docker container inspect --format '{{.Config.User}}' "${cid}")"
@@ -669,7 +666,6 @@ jobs:
             echo "Attestation verified: ${file}"
           done
 
-      # 公開の前提となる、イメージの参照、タグの参照先、同じタグの Release の有無を確かめる。
       # タグの付け替えを検出できる時間を短くするため、Publish release の直前に置く
       - name: Verify release target
         env:
@@ -758,7 +754,6 @@ jobs:
           expected="${RUNNER_TEMP}/release-assets"
           published="${RUNNER_TEMP}/published"
 
-          # Release が公開済みで、タグがビルドしたコミットを指したままである。
           # コミットの API に refs/tags/ 付きの ref を渡すと、軽量タグでも注釈付きタグでも、指しているコミットの SHA が得られる。
           # タグ名だけを渡さないのは、同じ名前のブランチがあると参照先が曖昧になるため
           draft="$(gh release view "${VERSION}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft)"
@@ -773,14 +768,12 @@ jobs:
           fi
           echo "The release ${VERSION} is published and the tag points to ${sha}"
 
-          # 公開されたアセットが、正規の成果物に release と同じ方法で作った container-image.txt を加えたものと過不足なく一致する
           echo "${IMAGE_REF}" > "${expected}/container-image.txt"
           gh release download "${VERSION}" --repo "${GITHUB_REPOSITORY}" --dir "${published}"
           diff -r "${expected}" "${published}"
           echo "Release assets match the canonical artifacts:"
           ls -1 "${published}"
 
-          # GHCR のバージョンタグが、container-image.txt に記録した参照と同じイメージを指している
           got="${IMAGE_NAME}@$(docker buildx imagetools inspect "${IMAGE_TAG}" --format '{{.Manifest.Digest}}')"
           if [[ "${got}" != "${IMAGE_REF}" ]]; then
             echo "::error::${IMAGE_TAG} points to ${got}, but ${IMAGE_REF} is expected"
@@ -788,7 +781,6 @@ jobs:
           fi
           echo "${IMAGE_TAG} points to ${got}"
 
-          # 公開されたアセットから、利用者と同じ手順で来歴を検証できる。
           # 利用者の手順に合わせ、--predicate-type は gh の既定値に任せ、--signer-digest と --source-digest も付けない。
           # コミットとの対応は、diff -r とタグの参照先の確認で確かめている。
           # アセットの名前は diff -r で照合済みのため、subject の名前は確かめない。
@@ -860,7 +852,6 @@ jobs:
           declare -A sums
           for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
             name="${APP_NAME}_${version_number}_${target}"
-            # SHA256SUMS の 2 列目が配布名と完全に一致する行だけを取り、0 件や複数件なら止める
             matched="$(awk -v name="${name}" '$2 == name {print $1}' SHA256SUMS)"
             if [[ ! "${matched}" =~ ^[0-9a-f]{64}$ ]]; then
               echo "::error::SHA256SUMS does not list exactly one sha256 for ${name}"
@@ -931,7 +922,7 @@ jobs:
           audience: ${{ vars.GATES_AUDIENCE }}
 
       # tap リポジトリを clone せず REST API だけで操作し、トークンを git の設定やファイルに残さない。
-      # 再実行で既存のブランチや PR を上書きしないよう、ブランチがないことを確かめてから作る。
+      # 途中で失敗しても再実行で続きから進められるよう、残ったブランチや PR を確かめてから足りないものだけを作る。
       # PR は自動ではマージせず、人が確認してからマージする
       - name: Create pull request
         env:
@@ -943,7 +934,7 @@ jobs:
           base="$(gh api "repos/${TAP_REPOSITORY}" --jq .default_branch)"
           base_sha="$(gh api "repos/${TAP_REPOSITORY}/git/ref/heads/${base}" --jq .object.sha)"
 
-          # 既存の定義ファイルを更新するときは、その blob の sha が要る。新規作成なら sha を渡さない。
+          # 既存の定義ファイルを更新するときは、その blob の sha が要る。
           # 作るブランチと同じコミットから読むよう、ref にはブランチ名ではなく base_sha を渡す
           sha_args=()
           existing_version=""
@@ -962,10 +953,15 @@ jobs:
             exit 1
           fi
 
-          # 古いバージョンの系列の修正リリースで、tap の定義ファイルを古いバージョンに戻す PR を作らない。
-          # Release の公開は済んでいるため、ジョブは失敗させずに警告だけを出して終える
+          # PR のマージ後の再実行では差分のない PR を作らず、古いバージョンの系列の修正リリースでは
+          # tap の定義ファイルを古いバージョンに戻す PR を作らない。
+          # Release の公開は済んでいるため、どちらもジョブは失敗させずに終える
           version_number="${VERSION#v}"
-          if [[ -n "${existing_version}" && "${existing_version}" != "${version_number}" &&
+          if [[ "${existing_version}" == "${version_number}" ]]; then
+            echo "::notice::${TAP_REPOSITORY} already has ${version_number}. No pull request is created"
+            exit 0
+          fi
+          if [[ -n "${existing_version}" &&
             "$(printf '%s\n' "${existing_version}" "${version_number}" | sort -V | tail -n 1)" == "${existing_version}" ]]; then
             echo "::warning::${TAP_REPOSITORY} already has ${existing_version}, which is higher than ${version_number}. No pull request is created"
             exit 0
@@ -973,28 +969,54 @@ jobs:
 
           # 存在しない場合も、認証や通信の障害でも失敗するため、エラーメッセージで「存在しない」を判定する。
           # gh api は 404 のとき、応答の本文に続けて gh: Not Found (HTTP 404) を出力する
+          branch_exists=false
           if err="$(gh api "repos/${TAP_REPOSITORY}/git/ref/heads/${branch}" 2>&1 > /dev/null)"; then
-            echo "::error::The branch ${branch} already exists in ${TAP_REPOSITORY}"
-            exit 1
-          fi
-          if [[ "${err}" != *"(HTTP 404)"* ]]; then
+            branch_exists=true
+          elif [[ "${err}" != *"(HTTP 404)"* ]]; then
             echo "::error::Could not check the branch ${branch}: ${err}"
             exit 1
           fi
 
-          # base64 の失敗を set -e で止めるため、gh の引数に直接書かず、コマンド置換で受けてから渡す
-          content="$(base64 -w 0 "${RUNNER_TEMP}/formula.rb")"
-          gh api -X POST "repos/${TAP_REPOSITORY}/git/refs" \
-            -f "ref=refs/heads/${branch}" -f "sha=${base_sha}" > /dev/null
-          gh api -X PUT "repos/${TAP_REPOSITORY}/contents/${formula_path}" \
-            -f "message=${APP_NAME} ${VERSION}" \
-            -f "content=${content}" \
-            -f "branch=${branch}" \
-            "${sha_args[@]}" > /dev/null
-          url="$(gh api -X POST "repos/${TAP_REPOSITORY}/pulls" \
-            -f "title=${APP_NAME} ${VERSION}" \
-            -f "head=${branch}" \
-            -f "base=${base}" \
-            -f "body=Update ${APP_NAME} to ${VERSION}. Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${VERSION}" \
-            --jq .html_url)"
+          # sha_args は base_sha の定義ファイルから取ったため、前回の実行が残した独自のコミットのないブランチは base_sha に付け直す。
+          # 独自のコミットがあるブランチは、人の変更を上書きしないよう、定義ファイルがこのジョブの書き出すものと同じときだけ使う
+          commit_formula=true
+          if [[ "${branch_exists}" == false ]]; then
+            gh api -X POST "repos/${TAP_REPOSITORY}/git/refs" \
+              -f "ref=refs/heads/${branch}" -f "sha=${base_sha}" > /dev/null
+          else
+            ahead_by="$(gh api "repos/${TAP_REPOSITORY}/compare/${base_sha}...${branch}" --jq .ahead_by)"
+            if [[ "${ahead_by}" == "0" ]]; then
+              gh api -X PATCH "repos/${TAP_REPOSITORY}/git/refs/heads/${branch}" \
+                -f "sha=${base_sha}" -F "force=true" > /dev/null
+            else
+              branch_formula="$(gh api -H "Accept: application/vnd.github.raw+json" \
+                "repos/${TAP_REPOSITORY}/contents/${formula_path}?ref=refs/heads/${branch}")"
+              if [[ "${branch_formula}" != "$(< "${RUNNER_TEMP}/formula.rb")" ]]; then
+                echo "::error::The branch ${branch} in ${TAP_REPOSITORY} has a ${formula_path} that differs from the one this job generates"
+                exit 1
+              fi
+              commit_formula=false
+            fi
+          fi
+
+          if [[ "${commit_formula}" == true ]]; then
+            # base64 の失敗を set -e で止めるため、gh の引数に直接書かず、コマンド置換で受けてから渡す
+            content="$(base64 -w 0 "${RUNNER_TEMP}/formula.rb")"
+            gh api -X PUT "repos/${TAP_REPOSITORY}/contents/${formula_path}" \
+              -f "message=${APP_NAME} ${VERSION}" \
+              -f "content=${content}" \
+              -f "branch=${branch}" \
+              "${sha_args[@]}" > /dev/null
+          fi
+
+          url="$(gh api "repos/${TAP_REPOSITORY}/pulls?state=open&head=${TAP_REPOSITORY%%/*}:${branch}&base=${base}" \
+            --jq '.[0].html_url // empty')"
+          if [[ -z "${url}" ]]; then
+            url="$(gh api -X POST "repos/${TAP_REPOSITORY}/pulls" \
+              -f "title=${APP_NAME} ${VERSION}" \
+              -f "head=${branch}" \
+              -f "base=${base}" \
+              -f "body=Update ${APP_NAME} to ${VERSION}. Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${VERSION}" \
+              --jq .html_url)"
+          fi
           echo "Pull request: ${url}"
